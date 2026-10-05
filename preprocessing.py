@@ -1,41 +1,31 @@
 """
 preprocessing.py
 =================
-Section 2: Custom Preprocessing & Augmentation Pipeline (REVISED).
+Section 2: Custom Preprocessing & Augmentation Pipeline (REVISED again).
 
-Changes from the original version, based on train/test diagnostics:
+Why this revision: check_sources.py showed that in the merged dataset
+Glaucoma / DR / Normal are all exactly 224x224 while Cataracts come in
+256 / 512 / 2592x1728 / 2464x1632 with a different colour cast. A network
+can score ~100% on Cataracts just by recognising resolution / blur / tint
+instead of the lens. The pipeline is therefore made *source-invariant*:
 
-  1. `crop_fundus_roi` now uses an ADAPTIVE (Otsu) threshold instead of a
-     fixed one, with a safety check that skips cropping entirely when an
-     image has no meaningful black border (already cropped). This fixes
-     the class-correlated / dataset-correlated border artifact found by
-     comparing avg_corner_brightness across train vs. test.
+  1. Adaptive (Otsu) ROI crop                       [unchanged]
+  2. Resize EVERY image to a canonical S x S (INTER_AREA), then to the
+     network size (bicubic) -> same resolution / blur statistics for all.
+  3. Colour + illumination normalisation (Ben Graham's method by default):
+         I' = 4*I - 4*GaussianBlur(I, sigma) + 128
+     followed by a circular mask, so colour cast and camera vignetting
+     can't identify the source. ("gray_world" and "none" also available.)
+  4. Optional CLAHE (LAB or legacy green-channel), off by default because
+     step 3 already normalises local contrast.
+  5. Augmentation (train only): flip, rotation, stronger colour jitter and
+     occasional Gaussian blur (hides residual sharpness cues).
+  6. Normalisation with mean/std computed on the TRAIN split by
+     compute_dataset_stats.py.
 
-  2. Color is now PRESERVED. The old pipeline extracted only the green
-     channel and replicated it into all 3 channels, discarding all color
-     info -- risky for a 4-class problem where color cues matter (DR
-     hemorrhages/exudates are red/yellow, cataract haze desaturates the
-     whole image). CLAHE is now applied to the L-channel in LAB color
-     space instead, which boosts local contrast without destroying hue.
-     The old green-channel function is kept (unused) for reference/ablation.
-
-  3. `RandomVerticalFlip` removed from augmentation (not anatomically
-     meaningful for fundus images and doesn't help cross-camera
-     generalization). `RandomAffine` now fills rotated corners with the
-     dataset's mean pixel value instead of black, so it doesn't
-     reintroduce the same "black border" confound the ROI-crop fix is
-     trying to remove.
-
-  4. Normalization now uses per-dataset computed mean/std (see
-     `compute_dataset_stats.py`) instead of hardcoded ImageNet stats,
-     since the post-CLAHE pixel distribution is not natural-photo-like.
-     Falls back to ImageNet stats with a warning if no computed stats
-     are available yet, so the pipeline still runs before you've
-     generated them.
-
-`RetinalPreprocessTransform` is a single callable usable as a torchvision
-transform: it can be dropped straight into `transforms.Compose([...])` or
-used stand-alone in a `Dataset.__getitem__`.
+`base_preprocess` is the single deterministic part (steps 1-4). Both the
+transform below and compute_dataset_stats.py call it, so the statistics
+always match what the network really sees.
 """
 
 import warnings
@@ -46,7 +36,6 @@ import numpy as np
 import torch
 from PIL import Image
 from torchvision import transforms
-from torchvision.transforms import functional as TF
 
 
 # --------------------------------------------------------------------- #
@@ -60,47 +49,22 @@ def crop_fundus_roi(
     Crop tightly around the circular fundus region, discarding the black
     background that fundus cameras typically produce around the retina.
 
-    Uses Otsu's method to pick the foreground/background threshold
-    per-image instead of a single fixed value, so it adapts to different
-    source datasets (different border darkness, different camera
-    conventions) rather than behaving inconsistently across them.
-
-    If an image has little or no dark border to begin with (already
-    cropped by the dataset provider), this is detected and the image is
-    returned unchanged -- this avoids Otsu incorrectly slicing into real
-    fundus content on images that don't have a border in the first place.
-
-    Args:
-        image_bgr: HxWx3 uint8 image in BGR order (OpenCV convention).
-        min_background_fraction: minimum fraction of the image that must
-            be classified as "background" before we bother cropping.
-            Below this, we assume the image is already tightly cropped.
-
-    Returns:
-        Cropped HxWx3 uint8 BGR image. If no meaningful border is found,
-        or on any degenerate case, the original image is returned
-        unchanged to avoid crashing the pipeline.
+    Uses Otsu's method per image. If an image has little or no dark border
+    (already cropped by the dataset provider) it is returned unchanged.
+    Any degenerate case also returns the original image.
     """
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
-    # Otsu picks the threshold automatically per-image.
     _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    # Otsu's binary output doesn't know which side is "foreground" -- by
-    # convention the fundus circle is the bright side and the border is
-    # dark, so if more than half the image got marked as the mask, that
-    # almost certainly means it inverted (bright border / dark center
-    # doesn't happen in fundus photography), so flip it back.
+    # Fundus circle is the bright side; if Otsu inverted it, flip back.
     if mask.mean() > 127:
         mask = cv2.bitwise_not(mask)
 
     background_fraction = 1.0 - (np.count_nonzero(mask) / mask.size)
     if background_fraction < min_background_fraction:
-        # No meaningful black border present -- already cropped, skip.
         return image_bgr
 
-    # Clean small noise specks so the bounding box isn't thrown off by
-    # stray bright/dark pixels outside the actual fundus circle.
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
@@ -109,60 +73,72 @@ def crop_fundus_roi(
         return image_bgr
 
     x, y, w, h = cv2.boundingRect(coords)
-    if w < 10 or h < 10:  # degenerate crop guard
+    if w < 10 or h < 10:
         return image_bgr
 
     return image_bgr[y:y + h, x:x + w]
 
 
 # --------------------------------------------------------------------- #
-# Step 2a: LAB-space CLAHE (COLOR-PRESERVING -- now the default)
+# Step 3: colour / illumination normalisation
+# --------------------------------------------------------------------- #
+def apply_ben_graham(
+    image_bgr: np.ndarray,
+    sigma_frac: float = 0.02,
+    mask_radius_frac: float = 0.9,
+) -> np.ndarray:
+    """
+    Ben Graham's preprocessing (Kaggle DR 2015): subtract the local average
+    colour so every image is centred on mid-gray, then blank everything
+    outside a circle. Removes global colour cast and uneven illumination,
+    keeps vessels / lesions / disc structure.
+    """
+    h, w = image_bgr.shape[:2]
+    sigma = max(1.0, sigma_frac * max(h, w))
+    blurred = cv2.GaussianBlur(image_bgr, (0, 0), sigma)
+    out = cv2.addWeighted(image_bgr, 4, blurred, -4, 128)
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    radius = int(min(h, w) / 2 * mask_radius_frac)
+    cv2.circle(mask, (w // 2, h // 2), radius, 1, thickness=-1)
+    out = np.where(mask[..., None] == 1, out, 128).astype(np.uint8)
+    return out
+
+
+def apply_gray_world(image_bgr: np.ndarray) -> np.ndarray:
+    """Rescale each channel so all three have the same mean (retina pixels only)."""
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    mask = gray > 20
+    if mask.sum() < 100:
+        return image_bgr
+    means = image_bgr[mask].reshape(-1, 3).mean(axis=0) + 1e-6
+    scale = means.mean() / means
+    out = np.clip(image_bgr.astype(np.float32) * scale[None, None, :], 0, 255)
+    return out.astype(np.uint8)
+
+
+# --------------------------------------------------------------------- #
+# Step 4: CLAHE variants (optional)
 # --------------------------------------------------------------------- #
 def apply_lab_clahe(
     image_bgr: np.ndarray,
     clip_limit: float = 2.0,
     tile_grid_size: Tuple[int, int] = (8, 8),
 ) -> np.ndarray:
-    """
-    Apply CLAHE to the L (lightness) channel in LAB color space, then
-    re-merge with the original a/b (color) channels. This boosts local
-    contrast (vessels, lesions, optic disc rim) the same way the old
-    green-channel approach did, but keeps hue/saturation intact -- so
-    the network can still use color as a cue (red hemorrhages vs. yellow
-    exudates vs. desaturated cataract haze), which a 4-class model needs.
-
-    Args:
-        image_bgr: HxWx3 uint8 BGR image.
-        clip_limit: CLAHE contrast clipping threshold.
-        tile_grid_size: CLAHE local neighborhood tile size.
-
-    Returns:
-        HxWx3 uint8 BGR image, contrast-enhanced, color preserved.
-    """
+    """CLAHE on the L channel of LAB; colour channels untouched."""
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
     l_channel, a_channel, b_channel = cv2.split(lab)
-
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
     l_eq = clahe.apply(l_channel)
-
-    lab_eq = cv2.merge([l_eq, a_channel, b_channel])
-    return cv2.cvtColor(lab_eq, cv2.COLOR_LAB2BGR)
+    return cv2.cvtColor(cv2.merge([l_eq, a_channel, b_channel]), cv2.COLOR_LAB2BGR)
 
 
-# --------------------------------------------------------------------- #
-# Step 2b: Green-channel extraction + CLAHE (LEGACY -- kept for ablation)
-# --------------------------------------------------------------------- #
 def apply_green_channel_clahe(
     image_bgr: np.ndarray,
     clip_limit: float = 2.0,
     tile_grid_size: Tuple[int, int] = (8, 8),
 ) -> np.ndarray:
-    """
-    Original approach: extract the green channel, apply CLAHE, re-project
-    across all 3 channels. Discards color entirely. Kept only so you can
-    still run the old pipeline as an ablation/comparison if you want to
-    confirm the color-preserving switch actually helps.
-    """
+    """Legacy: green channel + CLAHE, replicated to 3 channels (drops colour)."""
     green = image_bgr[:, :, 1]
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
     green_eq = clahe.apply(green)
@@ -170,22 +146,60 @@ def apply_green_channel_clahe(
 
 
 # --------------------------------------------------------------------- #
+# Deterministic part of the pipeline (steps 1-4)
+# --------------------------------------------------------------------- #
+def base_preprocess(
+    pil_image: Image.Image,
+    image_size: int = 300,
+    canon_size: int = 224,
+    color_norm: str = "ben_graham",
+    graham_sigma_frac: float = 0.02,
+    clahe_mode: str = "none",
+    clahe_clip_limit: float = 2.0,
+    clahe_tile_grid_size: Tuple[int, int] = (8, 8),
+) -> Image.Image:
+    """PIL RGB in -> PIL RGB (image_size x image_size) out. No randomness."""
+    rgb = np.array(pil_image.convert("RGB"))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+    # 1. ROI crop
+    bgr = crop_fundus_roi(bgr)
+
+    # 2. canonical resolution (same blur / resolution statistics for all sources)
+    if canon_size and canon_size > 0:
+        bgr = cv2.resize(bgr, (canon_size, canon_size), interpolation=cv2.INTER_AREA)
+
+    # 3. colour / illumination normalisation
+    if color_norm == "ben_graham":
+        bgr = apply_ben_graham(bgr, sigma_frac=graham_sigma_frac)
+    elif color_norm == "gray_world":
+        bgr = apply_gray_world(bgr)
+    elif color_norm not in ("none", None):
+        raise ValueError(f"Unknown color_norm: {color_norm!r}")
+
+    # 4. optional CLAHE
+    if clahe_mode == "lab":
+        bgr = apply_lab_clahe(bgr, clahe_clip_limit, clahe_tile_grid_size)
+    elif clahe_mode == "green":
+        bgr = apply_green_channel_clahe(bgr, clahe_clip_limit, clahe_tile_grid_size)
+    elif clahe_mode not in ("none", None):
+        raise ValueError(f"Unknown clahe_mode: {clahe_mode!r}")
+
+    out = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    return out.resize((image_size, image_size), Image.BICUBIC)
+
+
+# --------------------------------------------------------------------- #
 # Combined callable transform
 # --------------------------------------------------------------------- #
 class RetinalPreprocessTransform:
     """
-    End-to-end preprocessing + augmentation transform for retinal fundus
-    images. Accepts a PIL.Image (RGB) and returns a normalized torch
-    tensor ready for the model.
+    PIL (RGB) -> normalized torch tensor.
 
-    Pipeline:
-        PIL (RGB) -> BGR ndarray -> adaptive ROI crop -> LAB CLAHE
-                   -> PIL -> resize -> [augmentations if train=True]
-                   -> ToTensor -> Normalize(computed or ImageNet stats)
+        base_preprocess -> [augmentation if train=True]
+                        -> ToTensor -> Normalize(train-split mean/std)
     """
 
-    # Fallback only -- prefer passing norm_mean/norm_std computed from
-    # your own data via compute_dataset_stats.py.
     IMAGENET_MEAN = [0.485, 0.456, 0.406]
     IMAGENET_STD = [0.229, 0.224, 0.225]
 
@@ -193,24 +207,29 @@ class RetinalPreprocessTransform:
         self,
         image_size: int = 300,
         train: bool = True,
+        canon_size: int = 224,
+        color_norm: str = "ben_graham",
+        graham_sigma_frac: float = 0.02,
+        clahe_mode: str = "none",
         clahe_clip_limit: float = 2.0,
         clahe_tile_grid_size: Tuple[int, int] = (8, 8),
-        use_lab_clahe: bool = True,
         norm_mean: Optional[list] = None,
         norm_std: Optional[list] = None,
     ):
         self.image_size = image_size
         self.train = train
+        self.canon_size = canon_size
+        self.color_norm = color_norm
+        self.graham_sigma_frac = graham_sigma_frac
+        self.clahe_mode = clahe_mode
         self.clahe_clip_limit = clahe_clip_limit
         self.clahe_tile_grid_size = clahe_tile_grid_size
-        self.use_lab_clahe = use_lab_clahe
 
         if norm_mean is None or norm_std is None:
             warnings.warn(
                 "RetinalPreprocessTransform: no computed norm_mean/norm_std "
                 "provided -- falling back to ImageNet stats. Run "
-                "compute_dataset_stats.py and pass the result via Config "
-                "for accurate normalization.",
+                "compute_dataset_stats.py first.",
                 stacklevel=2,
             )
             norm_mean = self.IMAGENET_MEAN
@@ -219,20 +238,17 @@ class RetinalPreprocessTransform:
         self.norm_mean = norm_mean
         self.norm_std = norm_std
 
-        # Fill color for RandomAffine's rotated corners, in 0-255 range,
-        # matching the dataset's actual mean pixel value instead of
-        # defaulting to black (which would reintroduce a border-like
-        # artifact right after we just fixed the ROI-crop one).
+        # Rotation fill = dataset mean colour (~mid-gray after Ben Graham),
+        # so rotated corners don't reintroduce a black-border artifact.
         fill_255 = tuple(int(round(m * 255)) for m in norm_mean)
 
-        # Geometric + color augmentations, applied only during training.
-        # NOTE: RandomVerticalFlip removed -- not anatomically meaningful
-        # for fundus images and adds noise without helping cross-camera
-        # generalization.
         self.augment = transforms.Compose([
             transforms.RandomHorizontalFlip(p=0.5),
             transforms.RandomAffine(degrees=20, fill=fill_255),
-            transforms.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.05),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+            transforms.RandomApply(
+                [transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 1.5))], p=0.3
+            ),
         ])
 
         self.to_tensor_normalize = transforms.Compose([
@@ -241,70 +257,37 @@ class RetinalPreprocessTransform:
         ])
 
     def __call__(self, pil_image: Image.Image) -> torch.Tensor:
-        # 1. PIL RGB -> OpenCV BGR ndarray
-        rgb = np.array(pil_image.convert("RGB"))
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        pil_out = base_preprocess(
+            pil_image,
+            image_size=self.image_size,
+            canon_size=self.canon_size,
+            color_norm=self.color_norm,
+            graham_sigma_frac=self.graham_sigma_frac,
+            clahe_mode=self.clahe_mode,
+            clahe_clip_limit=self.clahe_clip_limit,
+            clahe_tile_grid_size=self.clahe_tile_grid_size,
+        )
 
-        # 2. Adaptive ROI crop
-        bgr = crop_fundus_roi(bgr)
-
-        # 3. Contrast enhancement (color-preserving by default)
-        if self.use_lab_clahe:
-            bgr = apply_lab_clahe(
-                bgr,
-                clip_limit=self.clahe_clip_limit,
-                tile_grid_size=self.clahe_tile_grid_size,
-            )
-        else:
-            bgr = apply_green_channel_clahe(
-                bgr,
-                clip_limit=self.clahe_clip_limit,
-                tile_grid_size=self.clahe_tile_grid_size,
-            )
-
-        # 4. Back to PIL RGB for torchvision transforms
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        pil_out = Image.fromarray(rgb)
-        pil_out = TF.resize(pil_out, [self.image_size, self.image_size])
-
-        # 5. Augmentation (train only)
         if self.train:
             pil_out = self.augment(pil_out)
 
-        # 6. Tensor + normalize
         return self.to_tensor_normalize(pil_out)
 
 
 def build_transforms(cfg) -> Tuple["RetinalPreprocessTransform", "RetinalPreprocessTransform"]:
-    """
-    Convenience factory returning (train_transform, eval_transform).
-
-    Reads cfg.norm_mean / cfg.norm_std if present (populated automatically
-    by Config.__post_init__ from compute_dataset_stats.py's output, if
-    that file exists). Falls back to ImageNet stats with a warning
-    otherwise -- run compute_dataset_stats.py once and re-run training
-    for correct normalization.
-    """
-    norm_mean = getattr(cfg, "norm_mean", None)
-    norm_std = getattr(cfg, "norm_std", None)
-    use_lab_clahe = getattr(cfg, "use_lab_clahe", True)
-
-    train_tf = RetinalPreprocessTransform(
+    """Factory returning (train_transform, eval_transform) from a Config."""
+    common = dict(
         image_size=cfg.image_size,
-        train=True,
+        canon_size=getattr(cfg, "canon_size", 224),
+        color_norm=getattr(cfg, "color_norm", "ben_graham"),
+        graham_sigma_frac=getattr(cfg, "graham_sigma_frac", 0.02),
+        clahe_mode=getattr(cfg, "clahe_mode", "none"),
         clahe_clip_limit=cfg.clahe_clip_limit,
         clahe_tile_grid_size=cfg.clahe_tile_grid_size,
-        use_lab_clahe=use_lab_clahe,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
+        norm_mean=getattr(cfg, "norm_mean", None),
+        norm_std=getattr(cfg, "norm_std", None),
     )
-    eval_tf = RetinalPreprocessTransform(
-        image_size=cfg.image_size,
-        train=False,
-        clahe_clip_limit=cfg.clahe_clip_limit,
-        clahe_tile_grid_size=cfg.clahe_tile_grid_size,
-        use_lab_clahe=use_lab_clahe,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
+    return (
+        RetinalPreprocessTransform(train=True, **common),
+        RetinalPreprocessTransform(train=False, **common),
     )
-    return train_tf, eval_tf

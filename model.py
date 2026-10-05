@@ -1,9 +1,9 @@
-"""
+r"""
 model.py
 ========
 Section 3: Novel Hybrid Architecture -- "Retinal-SwinNet".
 
-Design:
+Design (mode="hybrid", the paper model):
     Fundus Image
         |--------------------------------------------|
         v                                              v
@@ -11,7 +11,7 @@ Design:
     -> spatial feature map F_CNN               -> spatial token grid F_Swin
         |                                              |
         v                                              v
-      1x1 Conv projection                     Linear projection
+      1x1 Conv projection                     1x1 Conv projection
         \___________________  fused token dim (d) __________________/
                               |
                        Bidirectional Cross-Attention
@@ -26,17 +26,21 @@ Design:
                               |
                      4-class logits
 
-Both backbones are used as feature extractors. Their spatial token maps
-are passed into the cross-attention fusion layer, allowing CNN and
-Transformer tokens to query each other.
-"""
+REVISED: `mode` selects an ablation variant so the paper can show what each
+component contributes (layer names of the hybrid model are unchanged, so
+old hybrid checkpoints still load):
 
-from typing import Tuple
+    "hybrid"    : both branches + bidirectional cross-attention   (paper model)
+    "concat"    : both branches, projected + pooled + concatenated (no attention)
+    "cnn_only"  : EfficientNet-B3 branch only
+    "swin_only" : Swin branch only
+"""
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torchvision
+
+VALID_MODES = ("hybrid", "concat", "cnn_only", "swin_only")
 
 
 # --------------------------------------------------------------------- #
@@ -44,12 +48,7 @@ import torchvision
 # --------------------------------------------------------------------- #
 
 class EfficientNetB3Branch(nn.Module):
-    """
-    Truncated EfficientNet-B3 backbone.
-
-    Returns the last convolutional feature map before global pooling
-    and classification.
-    """
+    """Truncated EfficientNet-B3: returns the last conv feature map."""
 
     def __init__(self, pretrained: bool = True):
         super().__init__()
@@ -58,22 +57,13 @@ class EfficientNetB3Branch(nn.Module):
             torchvision.models.EfficientNet_B3_Weights.DEFAULT
             if pretrained else None
         )
+        backbone = torchvision.models.efficientnet_b3(weights=weights)
 
-        backbone = torchvision.models.efficientnet_b3(
-            weights=weights
-        )
-
-        # Full convolutional feature extractor
         self.features = backbone.features
-
-        # EfficientNet-B3 final feature channels
         self.out_channels = 1536
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Returns:
-            Tensor of shape (B, 1536, H', W')
-        """
+        """Returns (B, 1536, H', W')."""
         return self.features(x)
 
 
@@ -82,72 +72,30 @@ class EfficientNetB3Branch(nn.Module):
 # --------------------------------------------------------------------- #
 
 class SwinTransformerBranch(nn.Module):
-    """
-    Truncated Swin Transformer backbone.
+    """Truncated Swin backbone (swin_t / swin_b): returns final token grid."""
 
-    Supported variants:
-        - swin_t
-        - swin_b
-
-    Returns the final spatial token representation.
-    """
-
-    def __init__(
-        self,
-        variant: str = "swin_t",
-        pretrained: bool = True
-    ):
+    def __init__(self, variant: str = "swin_t", pretrained: bool = True):
         super().__init__()
 
         if variant == "swin_t":
-
-            weights = (
-                torchvision.models.Swin_T_Weights.DEFAULT
-                if pretrained else None
-            )
-
-            backbone = torchvision.models.swin_t(
-                weights=weights
-            )
-
+            weights = torchvision.models.Swin_T_Weights.DEFAULT if pretrained else None
+            backbone = torchvision.models.swin_t(weights=weights)
             self.out_channels = 768
-
         elif variant == "swin_b":
-
-            weights = (
-                torchvision.models.Swin_B_Weights.DEFAULT
-                if pretrained else None
-            )
-
-            backbone = torchvision.models.swin_b(
-                weights=weights
-            )
-
+            weights = torchvision.models.Swin_B_Weights.DEFAULT if pretrained else None
+            backbone = torchvision.models.swin_b(weights=weights)
             self.out_channels = 1024
-
         else:
-            raise ValueError(
-                f"Unsupported swin variant: {variant}"
-            )
+            raise ValueError(f"Unsupported swin variant: {variant}")
 
-        # Swin patch-merging feature stages
         self.features = backbone.features
-
-        # Final LayerNorm
         self.norm = backbone.norm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-
         tokens = self.features(x)
-
         tokens = self.norm(tokens)
-
         # (B, H, W, C) -> (B, C, H, W)
-        tokens = tokens.permute(
-            0, 3, 1, 2
-        ).contiguous()
-
-        return tokens
+        return tokens.permute(0, 3, 1, 2).contiguous()
 
 
 # --------------------------------------------------------------------- #
@@ -156,14 +104,9 @@ class SwinTransformerBranch(nn.Module):
 
 class CrossAttentionFusion(nn.Module):
     """
-    Projects CNN and Swin features into a shared embedding dimension.
-
-    CNN tokens attend to Swin tokens and Swin tokens attend to CNN tokens.
-
-    The resulting representations are globally pooled and concatenated
-    into the final fused representation:
-
-        F_Fused ∈ R^(B × 512)
+    Projects CNN and Swin features into a shared dimension; CNN tokens
+    attend to Swin tokens and vice-versa; results are pooled and
+    concatenated into F_Fused in R^(B x fused_dim).
     """
 
     def __init__(
@@ -181,128 +124,81 @@ class CrossAttentionFusion(nn.Module):
             "the two attended representations are concatenated."
         )
 
-        # CNN projection
-        self.cnn_proj = nn.Conv2d(
-            cnn_channels,
-            proj_dim,
-            kernel_size=1
-        )
+        self.cnn_proj = nn.Conv2d(cnn_channels, proj_dim, kernel_size=1)
+        self.swin_proj = nn.Conv2d(swin_channels, proj_dim, kernel_size=1)
 
-        # Swin projection
-        self.swin_proj = nn.Conv2d(
-            swin_channels,
-            proj_dim,
-            kernel_size=1
-        )
-
-        # CNN -> Swin attention
         self.cnn_to_swin_attn = nn.MultiheadAttention(
-            embed_dim=proj_dim,
-            num_heads=num_heads,
-            batch_first=True
+            embed_dim=proj_dim, num_heads=num_heads, batch_first=True
         )
-
-        # Swin -> CNN attention
         self.swin_to_cnn_attn = nn.MultiheadAttention(
-            embed_dim=proj_dim,
-            num_heads=num_heads,
-            batch_first=True
+            embed_dim=proj_dim, num_heads=num_heads, batch_first=True
         )
 
-        # Normalization layers
         self.cnn_norm = nn.LayerNorm(proj_dim)
         self.swin_norm = nn.LayerNorm(proj_dim)
 
     @staticmethod
     def _flatten(x: torch.Tensor) -> torch.Tensor:
-        """
-        Convert:
-
-            (B, C, H, W)
-
-        into:
-
-            (B, H*W, C)
-        """
-
-        b, c, h, w = x.shape
-
+        """(B, C, H, W) -> (B, H*W, C)"""
         return x.flatten(2).transpose(1, 2)
 
-    def forward(
-        self,
-        f_cnn: torch.Tensor,
-        f_swin: torch.Tensor
-    ) -> torch.Tensor:
+    def forward(self, f_cnn: torch.Tensor, f_swin: torch.Tensor) -> torch.Tensor:
+        cnn_tok = self._flatten(self.cnn_proj(f_cnn))
+        swin_tok = self._flatten(self.swin_proj(f_swin))
 
-        # Project CNN feature map
-        cnn_projected = self.cnn_proj(f_cnn)
-
-        # Project Swin feature map
-        swin_projected = self.swin_proj(f_swin)
-
-        # Convert feature maps to token sequences
-        cnn_tok = self._flatten(
-            cnn_projected
-        )
-
-        swin_tok = self._flatten(
-            swin_projected
-        )
-
-        # -------------------------------------------------------------- #
         # CNN tokens query Swin tokens
-        # -------------------------------------------------------------- #
-
         cnn_attended, _ = self.cnn_to_swin_attn(
-            query=cnn_tok,
-            key=swin_tok,
-            value=swin_tok
+            query=cnn_tok, key=swin_tok, value=swin_tok
         )
+        cnn_attended = self.cnn_norm(cnn_attended + cnn_tok)
 
-        cnn_attended = self.cnn_norm(
-            cnn_attended + cnn_tok
-        )
-
-        # -------------------------------------------------------------- #
         # Swin tokens query CNN tokens
-        # -------------------------------------------------------------- #
-
         swin_attended, _ = self.swin_to_cnn_attn(
-            query=swin_tok,
-            key=cnn_tok,
-            value=cnn_tok
+            query=swin_tok, key=cnn_tok, value=cnn_tok
         )
+        swin_attended = self.swin_norm(swin_attended + swin_tok)
 
-        swin_attended = self.swin_norm(
-            swin_attended + swin_tok
-        )
+        # Global average pooling + concat
+        return torch.cat([cnn_attended.mean(dim=1), swin_attended.mean(dim=1)], dim=1)
 
-        # -------------------------------------------------------------- #
-        # Global average pooling
-        # -------------------------------------------------------------- #
 
-        cnn_pooled = cnn_attended.mean(
-            dim=1
-        )
+class ConcatFusion(nn.Module):
+    """
+    Ablation: same projections / pooling / output size as CrossAttentionFusion
+    but WITHOUT cross-attention. Shows whether the attention actually helps.
+    """
 
-        swin_pooled = swin_attended.mean(
-            dim=1
-        )
+    def __init__(
+        self,
+        cnn_channels: int,
+        swin_channels: int,
+        proj_dim: int = 256,
+        fused_dim: int = 512,
+    ):
+        super().__init__()
+        assert fused_dim == 2 * proj_dim
 
-        # -------------------------------------------------------------- #
-        # Final fusion
-        # -------------------------------------------------------------- #
+        self.cnn_proj = nn.Conv2d(cnn_channels, proj_dim, kernel_size=1)
+        self.swin_proj = nn.Conv2d(swin_channels, proj_dim, kernel_size=1)
+        self.cnn_norm = nn.LayerNorm(proj_dim)
+        self.swin_norm = nn.LayerNorm(proj_dim)
 
-        fused = torch.cat(
-            [
-                cnn_pooled,
-                swin_pooled
-            ],
-            dim=1
-        )
+    def forward(self, f_cnn: torch.Tensor, f_swin: torch.Tensor) -> torch.Tensor:
+        c = self.cnn_norm(self.cnn_proj(f_cnn).mean(dim=(2, 3)))
+        s = self.swin_norm(self.swin_proj(f_swin).mean(dim=(2, 3)))
+        return torch.cat([c, s], dim=1)
 
-        return fused
+
+class SingleBranchProjection(nn.Module):
+    """Ablation head for one-branch models: 1x1 conv -> GAP -> LayerNorm -> fused_dim."""
+
+    def __init__(self, in_channels: int, fused_dim: int = 512):
+        super().__init__()
+        self.proj = nn.Conv2d(in_channels, fused_dim, kernel_size=1)
+        self.norm = nn.LayerNorm(fused_dim)
+
+    def forward(self, f: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.proj(f).mean(dim=(2, 3)))
 
 
 # --------------------------------------------------------------------- #
@@ -310,18 +206,7 @@ class CrossAttentionFusion(nn.Module):
 # --------------------------------------------------------------------- #
 
 class ClassifierHead(nn.Module):
-    """
-    Classification head:
-
-        Dropout(0.4)
-        -> Linear(512, 128)
-        -> ReLU
-        -> Dropout(0.2)
-        -> Linear(128, 4)
-
-    Output:
-        4-class logits
-    """
+    """Dropout(p1) -> Linear(in,hidden) -> ReLU -> Dropout(p2) -> Linear(hidden,classes)."""
 
     def __init__(
         self,
@@ -329,36 +214,19 @@ class ClassifierHead(nn.Module):
         hidden_dim: int = 128,
         num_classes: int = 4,
         p1: float = 0.4,
-        p2: float = 0.2
+        p2: float = 0.2,
     ):
         super().__init__()
 
         self.net = nn.Sequential(
-
             nn.Dropout(p1),
-
-            nn.Linear(
-                in_dim,
-                hidden_dim
-            ),
-
-            nn.ReLU(
-                inplace=True
-            ),
-
+            nn.Linear(in_dim, hidden_dim),
+            nn.ReLU(inplace=True),
             nn.Dropout(p2),
-
-            nn.Linear(
-                hidden_dim,
-                num_classes
-            )
+            nn.Linear(hidden_dim, num_classes),
         )
 
-    def forward(
-        self,
-        x: torch.Tensor
-    ) -> torch.Tensor:
-
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
@@ -368,24 +236,11 @@ class ClassifierHead(nn.Module):
 
 class RetinalSwinNet(nn.Module):
     """
-    Hybrid CNN-Swin Transformer architecture for:
+    Hybrid CNN-Swin Transformer for:
+        Glaucoma / Cataracts / Diabetic Retinopathy / Normal
 
-        1. Glaucoma
-        2. Cataracts
-        3. Diabetic Retinopathy
-        4. Normal
-
-    The underlying architecture remains unchanged:
-
-        EfficientNet-B3
-                +
-        Swin Transformer
-                ↓
-        Bidirectional Cross-Attention
-                ↓
-        Feature Fusion
-                ↓
-        4-Class Classifier
+    `mode` picks the full model or one of the ablation variants
+    (see module docstring).
     """
 
     def __init__(
@@ -399,155 +254,94 @@ class RetinalSwinNet(nn.Module):
         dropout_1: float = 0.4,
         dropout_2: float = 0.2,
         pretrained: bool = True,
+        mode: str = "hybrid",
     ):
         super().__init__()
 
-        # -------------------------------------------------------------- #
-        # EfficientNet-B3 local feature branch
-        # -------------------------------------------------------------- #
+        if mode not in VALID_MODES:
+            raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
+        self.mode = mode
 
-        self.cnn_branch = EfficientNetB3Branch(
-            pretrained=pretrained
+        use_cnn = mode in ("hybrid", "concat", "cnn_only")
+        use_swin = mode in ("hybrid", "concat", "swin_only")
+
+        self.cnn_branch = EfficientNetB3Branch(pretrained=pretrained) if use_cnn else None
+        self.swin_branch = (
+            SwinTransformerBranch(variant=swin_variant, pretrained=pretrained)
+            if use_swin else None
         )
 
-        # -------------------------------------------------------------- #
-        # Swin Transformer global feature branch
-        # -------------------------------------------------------------- #
+        self.fusion = None
+        self.single_proj = None
 
-        self.swin_branch = SwinTransformerBranch(
-            variant=swin_variant,
-            pretrained=pretrained
-        )
-
-        # -------------------------------------------------------------- #
-        # Cross-attention fusion
-        # -------------------------------------------------------------- #
-
-        self.fusion = CrossAttentionFusion(
-
-            cnn_channels=self.cnn_branch.out_channels,
-
-            swin_channels=self.swin_branch.out_channels,
-
-            proj_dim=proj_dim,
-
-            fused_dim=fused_dim,
-
-            num_heads=cross_attn_heads
-        )
-
-        # -------------------------------------------------------------- #
-        # 4-class classifier
-        # -------------------------------------------------------------- #
+        if mode == "hybrid":
+            self.fusion = CrossAttentionFusion(
+                cnn_channels=self.cnn_branch.out_channels,
+                swin_channels=self.swin_branch.out_channels,
+                proj_dim=proj_dim,
+                fused_dim=fused_dim,
+                num_heads=cross_attn_heads,
+            )
+        elif mode == "concat":
+            self.fusion = ConcatFusion(
+                cnn_channels=self.cnn_branch.out_channels,
+                swin_channels=self.swin_branch.out_channels,
+                proj_dim=proj_dim,
+                fused_dim=fused_dim,
+            )
+        elif mode == "cnn_only":
+            self.single_proj = SingleBranchProjection(self.cnn_branch.out_channels, fused_dim)
+        else:  # swin_only
+            self.single_proj = SingleBranchProjection(self.swin_branch.out_channels, fused_dim)
 
         self.classifier = ClassifierHead(
-
             in_dim=fused_dim,
-
             hidden_dim=classifier_hidden_dim,
-
             num_classes=num_classes,
-
             p1=dropout_1,
-
-            p2=dropout_2
+            p2=dropout_2,
         )
 
         # Cached feature maps for XAI
         self._last_cnn_feats = None
         self._last_swin_feats = None
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        return_features: bool = False
-    ):
+    def forward(self, x: torch.Tensor, return_features: bool = False):
+        f_cnn = self.cnn_branch(x) if self.cnn_branch is not None else None
+        f_swin = self.swin_branch(x) if self.swin_branch is not None else None
 
-        # -------------------------------------------------------------- #
-        # Extract local CNN features
-        # -------------------------------------------------------------- #
-
-        f_cnn = self.cnn_branch(x)
-
-        # -------------------------------------------------------------- #
-        # Extract global Transformer features
-        # -------------------------------------------------------------- #
-
-        f_swin = self.swin_branch(x)
-
-        # Store features for XAI
         self._last_cnn_feats = f_cnn
         self._last_swin_feats = f_swin
 
-        # -------------------------------------------------------------- #
-        # Cross-attention feature fusion
-        # -------------------------------------------------------------- #
+        if self.fusion is not None:
+            fused = self.fusion(f_cnn, f_swin)
+        elif self.mode == "cnn_only":
+            fused = self.single_proj(f_cnn)
+        else:
+            fused = self.single_proj(f_swin)
 
-        fused = self.fusion(
-            f_cnn,
-            f_swin
-        )
-
-        # -------------------------------------------------------------- #
-        # 4-class prediction
-        # -------------------------------------------------------------- #
-
-        logits = self.classifier(
-            fused
-        )
+        logits = self.classifier(fused)
 
         if return_features:
-
-            return (
-                logits,
-                fused,
-                f_cnn,
-                f_swin
-            )
-
+            return logits, fused, f_cnn, f_swin
         return logits
 
     # ------------------------------------------------------------------ #
-    # Differential learning-rate parameter groups
-    # ------------------------------------------------------------------ #
+    def get_param_groups(self, lr_head: float, lr_backbone: float, weight_decay: float):
+        """Pretrained backbones get the smaller LR; fusion/projection/classifier the larger."""
+        backbone_params = []
+        for branch in (self.cnn_branch, self.swin_branch):
+            if branch is not None:
+                backbone_params += list(branch.parameters())
 
-    def get_param_groups(
-        self,
-        lr_head: float,
-        lr_backbone: float,
-        weight_decay: float
-    ):
-        """
-        Pretrained CNN + Swin backbones receive the smaller learning rate.
-
-        Fusion + classifier receive the larger learning rate.
-        """
-
-        backbone_params = (
-            list(self.cnn_branch.parameters())
-            +
-            list(self.swin_branch.parameters())
-        )
-
-        head_params = (
-            list(self.fusion.parameters())
-            +
-            list(self.classifier.parameters())
-        )
+        head_params = list(self.classifier.parameters())
+        for module in (self.fusion, self.single_proj):
+            if module is not None:
+                head_params += list(module.parameters())
 
         return [
-
-            {
-                "params": backbone_params,
-                "lr": lr_backbone,
-                "weight_decay": weight_decay
-            },
-
-            {
-                "params": head_params,
-                "lr": lr_head,
-                "weight_decay": weight_decay
-            }
+            {"params": backbone_params, "lr": lr_backbone, "weight_decay": weight_decay},
+            {"params": head_params, "lr": lr_head, "weight_decay": weight_decay},
         ]
 
 
@@ -556,27 +350,16 @@ class RetinalSwinNet(nn.Module):
 # --------------------------------------------------------------------- #
 
 def build_model(cfg) -> RetinalSwinNet:
-    """
-    Factory function that builds Retinal-SwinNet using Config.
-    """
-
+    """Build Retinal-SwinNet (or an ablation variant) from Config."""
     return RetinalSwinNet(
-
         num_classes=cfg.num_classes,
-
         swin_variant=cfg.swin_backbone_name,
-
         proj_dim=cfg.fused_dim // 2,
-
         fused_dim=cfg.fused_dim,
-
         cross_attn_heads=cfg.cross_attn_heads,
-
         classifier_hidden_dim=cfg.classifier_hidden_dim,
-
         dropout_1=cfg.dropout_1,
-
         dropout_2=cfg.dropout_2,
-
-        pretrained=True
+        pretrained=True,
+        mode=getattr(cfg, "model_mode", "hybrid"),
     )

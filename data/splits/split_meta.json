@@ -1,0 +1,10 @@
+{
+  "seed": 42,
+  "n_images": 8861,
+  "n_train": 7088,
+  "n_val": 886,
+  "n_test": 887,
+  "hash_threshold": 12,
+  "patient_regex": "^(\\d+)_(?:left|right)",
+  "n_groups": 8116
+}

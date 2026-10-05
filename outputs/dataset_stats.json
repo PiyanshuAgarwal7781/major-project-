@@ -1,0 +1,26 @@
+{
+  "mean": [
+    0.5028266293270788,
+    0.5025104219226229,
+    0.5028604425165129
+  ],
+  "std": [
+    0.06602171571530563,
+    0.07476720150447558,
+    0.06475240188640612
+  ],
+  "n_images": 7088,
+  "source": "data/splits/train.csv",
+  "pipeline": {
+    "image_size": 300,
+    "canon_size": 224,
+    "color_norm": "ben_graham",
+    "graham_sigma_frac": 0.02,
+    "clahe_mode": "none",
+    "clahe_clip_limit": 2.0,
+    "clahe_tile_grid_size": [
+      8,
+      8
+    ]
+  }
+}
