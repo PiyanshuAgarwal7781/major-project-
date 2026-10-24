@@ -5,3 +5,12 @@ __pycache__/
 *.pyc 
 *.pth 
 *.pt 
+
+data/3rd_dataset/
+data/_download_tmp/
+data/splitsOfThree/Glaucoma/
+data/splitsOfThree/Cataracts/
+data/splitsOfThree/Diabetic_Retinopathy/
+data/splitsOfThree/Normal/
+outputs_three/
+checkpoints_three/

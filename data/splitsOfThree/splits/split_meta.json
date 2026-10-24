@@ -1,0 +1,26 @@
+{
+  "seed": 42,
+  "n_images": 13078,
+  "n_train": 10462,
+  "n_val": 1308,
+  "n_test": 1308,
+  "hash_threshold": 12,
+  "patient_regex": "^(\\d+)_(?:left|right)",
+  "n_groups": 9248,
+  "dataset_profile": "three",
+  "sources": {
+    "train": {
+      "AB": 7086,
+      "C": 3376
+    },
+    "val": {
+      "AB": 886,
+      "C": 422
+    },
+    "test": {
+      "AB": 889,
+      "C": 419
+    }
+  },
+  "cross_source_duplicate_groups": 1031
+}

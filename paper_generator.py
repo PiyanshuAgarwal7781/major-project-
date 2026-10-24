@@ -37,6 +37,11 @@ def _split_meta(cfg) -> dict:
     return {}
 
 
+def _pool_desc(cfg) -> str:
+    """Which source datasets were merged (follows the dataset profile)."""
+    return "Datasets A, B, and C" if getattr(cfg, "dataset_profile", "ab") == "three" else "Datasets A and B"
+
+
 def _preproc_summary(cfg) -> str:
     """One-sentence plain-text description of the preprocessing actually used."""
     parts = ["adaptive circular ROI cropping"]
@@ -265,7 +270,7 @@ training split), and $\gamma=2.0$ is the focal-loss focusing parameter.
 
 ### D. Dataset Strategy and Evaluation Protocol
 
-Datasets A and B are merged into a single pool. The pool is partitioned
+@@POOL@@ are merged into a single pool. The pool is partitioned
 once, before any training, into training (80\%), validation (10\%), and
 test (10\%) subsets using a stratified, group-aware split
 (\texttt{StratifiedGroupKFold}). Near-duplicate images (perceptual-hash
@@ -290,6 +295,7 @@ patient-level overlap between subsets cannot be fully excluded.
         static
         .replace("@@PREPROC@@", _preprocessing_section(cfg))
         .replace("@@HASHT@@", str(hash_t))
+        .replace("@@POOL@@", _pool_desc(cfg))
     )
 
 
@@ -336,7 +342,7 @@ def generate_experimental_setup(cfg, report: Dict) -> str:
 
     return f"""## Experimental Setup
 
-**Dataset split:** Datasets A and B are merged and split once into
+**Dataset split:** {_pool_desc(cfg)} are merged and split once into
 {split_str} with a stratified, group-aware procedure (seed
 {getattr(cfg, 'seed', 42)} for training; the split itself is stored as CSV
 manifests for reproducibility).

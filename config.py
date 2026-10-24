@@ -11,6 +11,10 @@ this project gets written up for the IEEE submission.
 REVISED (split): the merged dataset in `train_root` is split into
 train/val/test by `split_dataset.py` (CSV manifests in `splits_dir`).
 
+REVISED (three datasets): `RETINA_DATASET=three` switches every script to the
+pooled A+B+C folder (data/splitsOfThree) with its own splits, normalisation
+stats, checkpoints and outputs. Without the variable nothing changes.
+
 REVISED (source-invariant preprocessing): check_sources.py showed that
 Glaucoma / DR / Normal are all 224x224 while Cataracts come in other
 resolutions with a different colour cast. To stop the network from
@@ -45,6 +49,12 @@ class Config:
 
     # Where split_dataset.py writes train.csv / val.csv / test.csv
     splits_dir: str = "./data/splits"
+
+    # Dataset profile (set with the environment variable RETINA_DATASET):
+    #   "ab"    (default) : merged A+B in ./data/train, results in ./outputs, ./checkpoints
+    #   "three"           : pooled A+B+C in ./data/splitsOfThree, results in
+    #                       ./outputs_three and ./checkpoints_three (old results stay untouched)
+    dataset_profile: str = "ab"
 
     # Split ratios: 80% train / 10% val / 10% test
     split_val_frac: float = 0.10
@@ -165,6 +175,18 @@ class Config:
         return json.loads(json.dumps(sig))
 
     def __post_init__(self):
+        # --- dataset profile switch (applied first so every path below follows it) ---
+        profile = os.environ.get("RETINA_DATASET", self.dataset_profile).strip().lower()
+        if profile not in ("ab", "three"):
+            raise ValueError(f"RETINA_DATASET must be 'ab' or 'three', got {profile!r}")
+        self.dataset_profile = profile
+        if profile == "three":
+            self.train_root = "./data/splitsOfThree"
+            self.splits_dir = "./data/splitsOfThree/splits"
+            self.stats_path = "./outputs_three/dataset_stats.json"
+            self.checkpoint_dir = "./checkpoints_three"
+            self.output_dir = "./outputs_three"
+
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         os.makedirs(self.output_dir, exist_ok=True)
 

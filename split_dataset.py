@@ -1,18 +1,38 @@
 """
 split_dataset.py
-Leakage-aware, stratified train/val/test split of the merged dataset (data/train).
-Writes CSV manifests to data/splits/. Images are NOT moved or copied.
-Never touches data/test.
+================
+Leakage-aware, stratified train/val/test split of the pooled dataset.
 
-    python split_dataset.py          # 80/10/10
-    python split_dataset.py --force  # overwrite (changes the test set!)
+Writes CSV manifests (train.csv / val.csv / test.csv) to Config.splits_dir.
+Images are NOT moved, copied, or modified. data/test is never touched.
+
+Leakage handling:
+  * baked-in aug_* files are excluded (same rule as training)
+  * near-duplicate images (exact/resized/re-encoded/flipped copies) are
+    found with a perceptual dHash and forced into the same split -- this
+    also catches the SAME photo appearing in two different source datasets
+  * optional patient-id grouping from filenames (e.g. 123_left.jpg /
+    123_right.jpg) so both eyes of a patient stay together
+  * the split itself is StratifiedGroupKFold (class balance is kept,
+    groups never straddle splits)
+
+Three-dataset mode (files named  AB__xxx.jpg / C__xxx.jpg, see
+build_three_dataset.py): the split is stratified by (class, source), so
+every split contains every source in the same proportion, and a per-source
+table is printed and stored in split_meta.json.
+
+Usage:
+    python split_dataset.py            # 80/10/10, seed from config
+    python split_dataset.py --force    # overwrite existing splits
+                                       # (this CHANGES the test set!)
 """
+
 import argparse
 import csv
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 
 import numpy as np
 from PIL import Image
@@ -26,6 +46,8 @@ HASH_BITS = HASH_SIZE * HASH_SIZE
 
 
 class DSU:
+    """Union-find, used to merge duplicate/patient links into groups."""
+
     def __init__(self, n):
         self.p = list(range(n))
 
@@ -39,6 +61,18 @@ class DSU:
         ra, rb = self.find(a), self.find(b)
         if ra != rb:
             self.p[rb] = ra
+
+
+def source_of(path: str) -> str:
+    """'AB__img.jpg' -> 'AB'; files without a '__' prefix -> 'orig'."""
+    base = os.path.basename(path)
+    return base.split("__", 1)[0] if "__" in base else "orig"
+
+
+def patient_name(path: str) -> str:
+    """File name without the source prefix (so the patient regex still matches)."""
+    base = os.path.basename(path)
+    return base.split("__", 1)[1] if "__" in base else base
 
 
 def dhash_pair(path):
@@ -57,6 +91,7 @@ def dhash_pair(path):
 
 
 def near_duplicate_pairs(H, Hf, threshold, chunk=512):
+    """Yield (i, j), i < j, whose hamming distance (or vs. flipped j) <= threshold."""
     Hn = H.astype(np.float32)
     Hfn = Hf.astype(np.float32)
     sums = Hn.sum(1)
@@ -96,10 +131,11 @@ def build_groups(paths, threshold, patient_regex):
         rx = re.compile(patient_regex, re.IGNORECASE)
         seen, matched = {}, 0
         for i, p in enumerate(paths):
-            m = rx.match(os.path.basename(p))
+            m = rx.match(patient_name(p))
             if m:
                 matched += 1
-                key = m.group(1)
+                # same patient id only counts within the same source dataset
+                key = (source_of(p), m.group(1))
                 if key in seen:
                     dsu.union(i, seen[key])
                 else:
@@ -115,19 +151,20 @@ def build_groups(paths, threshold, patient_regex):
     return groups
 
 
-def one_fold(idx, labels, groups, n_splits, seed):
+def one_fold(idx, strata, groups, n_splits, seed):
     """Hold out one stratified, group-respecting fold. Returns (rest, held)."""
     sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    tr, held = next(sgkf.split(idx, labels[idx], groups[idx]))
+    tr, held = next(sgkf.split(idx, strata[idx], groups[idx]))
     return idx[tr], idx[held]
 
 
-def write_csv(path, idx, rel_paths, labels, groups, class_names):
+def write_csv(path, idx, rel_paths, labels, groups, sources, class_names):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["path", "class", "label", "group_id"])
+        w.writerow(["path", "class", "label", "group_id", "source"])
         for i in sorted(idx):
-            w.writerow([rel_paths[i], class_names[labels[i]], int(labels[i]), int(groups[i])])
+            w.writerow([rel_paths[i], class_names[labels[i]], int(labels[i]),
+                        int(groups[i]), sources[i]])
 
 
 def main():
@@ -138,10 +175,15 @@ def main():
     ap.add_argument("--test_frac", type=float, default=CFG.split_test_frac)
     ap.add_argument("--hash_threshold", type=int, default=CFG.split_hash_threshold)
     ap.add_argument("--patient_regex", default=r"^(\d+)_(?:left|right)",
-                    help="regex with ONE capture group = patient id; '' to disable")
+                    help="regex with ONE capture group = patient id; pass '' to disable")
+    ap.add_argument("--no_source_strat", action="store_true",
+                    help="stratify by class only (ignore the source prefix)")
     ap.add_argument("--seed", type=int, default=CFG.seed)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
+
+    print(f"[Split] dataset profile: {CFG.dataset_profile} | root: {args.train_root} "
+          f"| manifests -> {args.splits_dir}")
 
     os.makedirs(args.splits_dir, exist_ok=True)
     out = {k: os.path.join(args.splits_dir, f"{k}.csv") for k in ("train", "val", "test")}
@@ -151,40 +193,71 @@ def main():
             f"pass --force only if you really want that."
         )
 
-    # Same enumeration as training (aug_* files excluded, data/test never read).
+    # Same enumeration as training (aug_* excluded). data/test is never read.
     ds = RetinalFundusDataset(args.train_root, CFG.class_names, exclude_augmented=True)
     paths = [p for p, _ in ds.samples]
     labels = np.array([l for _, l in ds.samples])
     rel_paths = [os.path.relpath(p, args.train_root).replace("\\", "/") for p in paths]
+    sources = np.array([source_of(p) for p in paths])
+    src_names = sorted(set(sources.tolist()))
     n = len(paths)
+    print(f"[Split] sources found: {dict(Counter(sources.tolist()))}")
 
     groups = build_groups(paths, args.hash_threshold, args.patient_regex or None)
+
+    # duplicates that span two different source datasets (the main cross-dataset leakage risk)
+    g2s = defaultdict(set)
+    for g, s in zip(groups.tolist(), sources.tolist()):
+        g2s[g].add(s)
+    n_cross = sum(1 for v in g2s.values() if len(v) > 1)
+    if len(src_names) > 1:
+        print(f"[Split] groups that contain images from MORE THAN ONE source: {n_cross} "
+              f"(kept together in one split)")
+
+    # stratify by (class, source) when several sources exist
+    if len(src_names) > 1 and not args.no_source_strat:
+        src_idx = np.array([src_names.index(s) for s in sources])
+        strata = labels * len(src_names) + src_idx
+        print("[Split] stratifying by (class, source)")
+    else:
+        strata = labels
+        print("[Split] stratifying by class")
 
     n_test_folds = max(2, round(1 / args.test_frac))
     n_val_folds = max(2, round(1 / (args.val_frac / (1 - args.test_frac))))
     all_idx = np.arange(n)
-    rest, test_idx = one_fold(all_idx, labels, groups, n_test_folds, args.seed)
-    train_idx, val_idx = one_fold(rest, labels, groups, n_val_folds, args.seed + 1)
+    rest, test_idx = one_fold(all_idx, strata, groups, n_test_folds, args.seed)
+    train_idx, val_idx = one_fold(rest, strata, groups, n_val_folds, args.seed + 1)
 
     # Leakage check: no group may appear in more than one split.
-    gs = {k: set(groups[v].tolist()) for k, v in
-          (("train", train_idx), ("val", val_idx), ("test", test_idx))}
+    splits = (("train", train_idx), ("val", val_idx), ("test", test_idx))
+    gs = {k: set(groups[v].tolist()) for k, v in splits}
     assert not (gs["train"] & gs["val"]) and not (gs["train"] & gs["test"]) \
         and not (gs["val"] & gs["test"]), "group leakage across splits!"
     assert len(train_idx) + len(val_idx) + len(test_idx) == n
 
-    for k, idx in (("train", train_idx), ("val", val_idx), ("test", test_idx)):
-        write_csv(out[k], idx, rel_paths, labels, groups, CFG.class_names)
+    for k, idx in splits:
+        write_csv(out[k], idx, rel_paths, labels, groups, sources, CFG.class_names)
 
     print(f"\n{'Class':<24}" + "".join(f"{k:>16}" for k in ("train", "val", "test")))
     for ci, cname in enumerate(CFG.class_names):
         row = f"{cname:<24}"
-        for idx in (train_idx, val_idx, test_idx):
+        for _, idx in splits:
             c = int((labels[idx] == ci).sum())
             row += f"{c:>7} ({100 * c / len(idx):4.1f}%)"
         print(row)
     print(f"{'TOTAL':<24}" + "".join(
-        f"{len(i):>7} ({100 * len(i) / n:4.1f}%)" for i in (train_idx, val_idx, test_idx)))
+        f"{len(i):>7} ({100 * len(i) / n:4.1f}%)" for _, i in splits))
+
+    src_table = {k: {s: int((sources[idx] == s).sum()) for s in src_names} for k, idx in splits}
+    if len(src_names) > 1:
+        print(f"\n{'Source':<24}" + "".join(f"{k:>16}" for k in ("train", "val", "test")))
+        for s in src_names:
+            row = f"{s:<24}"
+            for k, idx in splits:
+                c = src_table[k][s]
+                row += f"{c:>7} ({100 * c / len(idx):4.1f}%)"
+            print(row)
 
     with open(os.path.join(args.splits_dir, "split_meta.json"), "w") as f:
         json.dump({
@@ -192,6 +265,9 @@ def main():
             "n_train": len(train_idx), "n_val": len(val_idx), "n_test": len(test_idx),
             "hash_threshold": args.hash_threshold, "patient_regex": args.patient_regex,
             "n_groups": int(groups.max() + 1),
+            "dataset_profile": CFG.dataset_profile,
+            "sources": src_table,
+            "cross_source_duplicate_groups": n_cross,
         }, f, indent=2)
     print(f"\n[Split] wrote manifests to {args.splits_dir}")
 

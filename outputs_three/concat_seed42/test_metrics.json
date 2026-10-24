@@ -1,0 +1,48 @@
+{
+  "seed": 42,
+  "model_mode": "concat",
+  "swin_variant": "swin_t",
+  "best_epoch": 24,
+  "best_val_macro_f1": 0.8662178794527032,
+  "test_accuracy": 0.827217125382263,
+  "test_macro_f1": 0.8477899116796171,
+  "per_class_metrics": {
+    "Glaucoma": {
+      "precision": 0.8381742738589212,
+      "recall": 0.8278688524590164,
+      "specificity": 0.9633458646616542,
+      "f1_score": 0.8329896907216495,
+      "support": 244
+    },
+    "Cataracts": {
+      "precision": 0.9459459459459459,
+      "recall": 0.9776536312849162,
+      "specificity": 0.9911426040744021,
+      "f1_score": 0.9615384615384616,
+      "support": 179
+    },
+    "Diabetic_Retinopathy": {
+      "precision": 0.8191489361702128,
+      "recall": 0.7837150127226463,
+      "specificity": 0.9256830601092896,
+      "f1_score": 0.801040312093628,
+      "support": 393
+    },
+    "Normal": {
+      "precision": 0.7845849802371542,
+      "recall": 0.806910569105691,
+      "specificity": 0.866421568627451,
+      "f1_score": 0.7955911823647295,
+      "support": 492
+    }
+  },
+  "per_class_roc_auc": {
+    "Glaucoma": 0.9648384537162578,
+    "Cataracts": 0.9990400364192369,
+    "Diabetic_Retinopathy": 0.9538119273071094,
+    "Normal": 0.9253534493065518
+  },
+  "n_train": 10462,
+  "n_val": 1308,
+  "n_test": 1308
+}
