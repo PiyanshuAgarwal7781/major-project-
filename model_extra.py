@@ -1,19 +1,24 @@
 """
 model_extra.py
 ==============
-Extra backbones for the comparison table (ConvNeXt now; DINO / RETFound later).
-Same recipe as swin_only: backbone -> norm -> 1x1 proj -> GAP -> LayerNorm
--> classifier head, so the comparison against the existing models is fair.
+Extra backbones for the comparison table:
+    convnext_tiny  : ConvNeXt-Tiny (ImageNet, torchvision)
+    dinov2_vits14  : DINOv2 ViT-S/14 (self-supervised, torch.hub facebookresearch/dinov2)
+    (RETFound will be added later)
+
+Same recipe as swin_only for every model: backbone -> (norm) -> 1x1 proj
+-> GAP -> LayerNorm -> classifier head, so the comparison is fair.
 
 model.py is NOT modified. Use via train_extra.py / run_seeds_extra.py.
 """
 
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision
 
 from model import SingleBranchProjection, ClassifierHead
 
-EXTRA_MODES = ("convnext_tiny",)
+EXTRA_MODES = ("convnext_tiny", "dinov2_vits14")
 
 
 class ConvNeXtTinyBranch(nn.Module):
@@ -31,6 +36,43 @@ class ConvNeXtTinyBranch(nn.Module):
         return self.norm(self.features(x))      # (B, 768, H/32, W/32)
 
 
+class DINOv2ViTS14Branch(nn.Module):
+    """
+    DINOv2 ViT-S/14. The 300x300 input is resized to 224x224 inside the branch
+    (patch size 14 -> 16x16 token grid). This loses nothing: preprocessing already
+    squeezes every image to 224 before upscaling to 300.
+    Returns the patch-token grid as (B, 384, 16, 16).
+    """
+
+    def __init__(self, pretrained: bool = True, input_size: int = 224):
+        super().__init__()
+        import torch
+        self.vit = torch.hub.load(
+            "facebookresearch/dinov2", "dinov2_vits14", pretrained=pretrained
+        )
+        self.input_size = input_size
+        self.out_channels = 384
+
+    def forward(self, x):
+        x = F.interpolate(
+            x, size=(self.input_size, self.input_size),
+            mode="bilinear", align_corners=False, antialias=True,
+        )
+        feats = self.vit.forward_features(x)
+        tokens = feats["x_norm_patchtokens"]            # (B, N, 384)
+        b, n, c = tokens.shape
+        g = int(n ** 0.5)
+        return tokens.transpose(1, 2).reshape(b, c, g, g).contiguous()
+
+
+def _make_branch(mode: str, pretrained: bool):
+    if mode == "convnext_tiny":
+        return ConvNeXtTinyBranch(pretrained)
+    if mode == "dinov2_vits14":
+        return DINOv2ViTS14Branch(pretrained)
+    raise ValueError(f"mode must be one of {EXTRA_MODES}, got {mode!r}")
+
+
 class ExtraNet(nn.Module):
     def __init__(self, mode, num_classes=4, fused_dim=512, hidden=128,
                  p1=0.4, p2=0.2, pretrained=True):
@@ -38,7 +80,7 @@ class ExtraNet(nn.Module):
         if mode not in EXTRA_MODES:
             raise ValueError(f"mode must be one of {EXTRA_MODES}, got {mode!r}")
         self.mode = mode
-        self.backbone = ConvNeXtTinyBranch(pretrained)
+        self.backbone = _make_branch(mode, pretrained)
         self.single_proj = SingleBranchProjection(self.backbone.out_channels, fused_dim)
         self.classifier = ClassifierHead(fused_dim, hidden, num_classes, p1, p2)
 
